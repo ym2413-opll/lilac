@@ -1754,34 +1754,59 @@ static char *resolve_image_key(Doc *doc, const char *src)
 {
     Buf b = {0};
     int i, n;
+    int fromFile = 0;
+    int isAbs = 0;
     char *res;
     const char *p;
 
-    if (!src || !src[0]) return NULL;
+    if (!src) return NULL;
+    while (*src == ' ' || *src == '\t' || *src == '\r' || *src == '\n') src++;
+    if (!src[0]) return NULL;
     if (!ascii_nicmp(src, "data:", 5)) return _strdup(src);
     if (!ascii_nicmp(src, "http://", 7) || !ascii_nicmp(src, "https://", 8)) return _strdup(src);
 
     p = src;
     if (!ascii_nicmp(p, "file:///", 8)) {
         p += 8;
+        fromFile = 1;
     } else if (!ascii_nicmp(p, "file://localhost/", 17)) {
         p += 17;
+        fromFile = 1;
     } else if (!ascii_nicmp(p, "file://", 7)) {
         return _strdup(src);
     } else if (!ascii_nicmp(p, "file:", 5)) {
         p += 5;
+        fromFile = 1;
     }
 
     /* strip query / fragment, percent-decode (as UTF-8) */
     n = (int)strlen(p);
     for (i = 0; i < n; i++) if (p[i] == '?' || p[i] == '#') { n = i; break; }
+    while (n > 0 && (p[n - 1] == ' ' || p[n - 1] == '\t' || p[n - 1] == '\r' || p[n - 1] == '\n')) n--;
     for (i = 0; i < n; i++) {
         if (p[i] == '%' && i + 2 < n && isxdigit((unsigned char)p[i + 1]) && isxdigit((unsigned char)p[i + 2])) {
             char hx[3] = { p[i + 1], p[i + 2], 0 };
-            buf_putc(&b, (char)strtol(hx, NULL, 16));
+            int byteVal = (int)strtol(hx, NULL, 16);
+            if (byteVal == 0) {
+                buf_free(&b);
+                return NULL;
+            }
+            buf_putc(&b, (char)byteVal);
             i += 2;
         } else {
             buf_putc(&b, p[i]);
+        }
+    }
+
+    if (b.p) {
+        size_t s = 0;
+        while (s < b.n && (b.p[s] == ' ' || b.p[s] == '\t' || b.p[s] == '\r' || b.p[s] == '\n')) s++;
+        if (s > 0) {
+            memmove(b.p, b.p + s, b.n - s + 1);
+            b.n -= s;
+        }
+        while (b.n > 0 && (b.p[b.n - 1] == ' ' || b.p[b.n - 1] == '\t' || b.p[b.n - 1] == '\r' || b.p[b.n - 1] == '\n')) {
+            b.p[--b.n] = 0;
         }
     }
 
@@ -1797,10 +1822,36 @@ static char *resolve_image_key(Doc *doc, const char *src)
         return NULL;
     }
 
+    isAbs = (b.p && b.p[0] && b.p[1] == ':');
+    if (!isAbs && !fromFile && b.p) {
+        int depth = 0, minDepth = 0;
+        const char *seg = b.p;
+        while (*seg) {
+            const char *sep = seg;
+            int slen;
+            while (*sep && *sep != '/' && *sep != '\\') sep++;
+            slen = (int)(sep - seg);
+            if (slen == 2 && seg[0] == '.' && seg[1] == '.') {
+                depth--;
+                if (depth < minDepth) minDepth = depth;
+            } else if (slen > 0 && !(slen == 1 && seg[0] == '.')) {
+                depth++;
+            }
+            seg = *sep ? sep + 1 : sep;
+        }
+        if (minDepth < -3) {
+            buf_free(&b);
+            return NULL;
+        }
+    }
     res = path_join(doc->dir, b.p ? b.p : "");
     buf_free(&b);
-    /* Prevent arbitrary local file inclusion outside the document directory */
-    if (res && !path_is_within(res, doc->dir)) {
+    if (res && path_is_remote(res)) {
+        free(res);
+        return NULL;
+    }
+    /* Block arbitrary absolute paths or file:// paths outside the document directory, while allowing relative paths */
+    if (res && (isAbs || fromFile) && !path_is_within(res, doc->dir)) {
         free(res);
         return NULL;
     }

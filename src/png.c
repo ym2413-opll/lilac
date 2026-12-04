@@ -210,18 +210,37 @@ static int render_page_to_png_file(const Layout *L, int page, int w, int h,
             case IT_IMAGE: {
                 Image *img = it->img;
                 if (img && img->w > 0 && img->h > 0 && img->pixels) {
-                    BITMAPINFO ibi;
-                    memset(&ibi, 0, sizeof(ibi));
-                    ibi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-                    ibi.bmiHeader.biWidth = img->w;
-                    ibi.bmiHeader.biHeight = -img->h;
-                    ibi.bmiHeader.biPlanes = 1;
-                    ibi.bmiHeader.biBitCount = 32;
-                    ibi.bmiHeader.biCompression = BI_RGB;
-                    StretchDIBits(hdc,
-                                  round_i(it->x), round_i(it->y), round_i(it->w), round_i(it->h),
-                                  0, 0, img->w, img->h,
-                                  img->pixels, &ibi, DIB_RGB_COLORS, SRCCOPY);
+                    int dx = round_i(it->x);
+                    int dy = round_i(it->y);
+                    int dw = round_i(it->w);
+                    int dh = round_i(it->h);
+                    if (dw > 0 && dh > 0) {
+                        HBITMAP hbm = img->hasAlpha ? (HBITMAP)image_get_hbm(img) : NULL;
+                        if (hbm) {
+                            HDC memDC = CreateCompatibleDC(hdc);
+                            if (memDC) {
+                                HGDIOBJ oldBm = SelectObject(memDC, hbm);
+                                BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+                                AlphaBlend(hdc, dx, dy, dw, dh, memDC, 0, 0, img->w, img->h, bf);
+                                SelectObject(memDC, oldBm);
+                                DeleteDC(memDC);
+                                break;
+                            }
+                        }
+                        {
+                            BITMAPINFO ibi;
+                            memset(&ibi, 0, sizeof(ibi));
+                            ibi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                            ibi.bmiHeader.biWidth = img->w;
+                            ibi.bmiHeader.biHeight = -img->h;
+                            ibi.bmiHeader.biPlanes = 1;
+                            ibi.bmiHeader.biBitCount = 32;
+                            ibi.bmiHeader.biCompression = BI_RGB;
+                            StretchDIBits(hdc, dx, dy, dw, dh,
+                                          0, 0, img->w, img->h,
+                                          img->pixels, &ibi, DIB_RGB_COLORS, SRCCOPY);
+                        }
+                    }
                 }
                 break;
             }

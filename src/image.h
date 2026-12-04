@@ -15,6 +15,11 @@ typedef enum ImageFormat {
     IMG_UNKNOWN = 0, IMG_PNG, IMG_JPEG, IMG_GIF, IMG_BMP, IMG_TIFF, IMG_OTHER
 } ImageFormat;
 
+#define IMG_FAIL_NONE      0
+#define IMG_FAIL_NOT_FOUND 1
+#define IMG_FAIL_DECODE    2
+#define IMG_FAIL_BLOCKED   3
+
 typedef struct Image {
     char     *key;      /* resolved absolute path or URL (UTF-8) */
     int       w, h;     /* pixel size (0 if not loaded) */
@@ -44,6 +49,8 @@ int         image_fetch_remote(Image *img);
 
 /* Decode encoded bytes into img (sets w,h,pixels,hasAlpha,format). 0 = ok. */
 int image_decode(Image *img, const uint8_t *data, size_t size);
+/* Get or create cached premultiplied 32bpp HBITMAP for GDI AlphaBlend. */
+void *image_get_hbm(Image *img);
 /* Encode BGRA pixels as PNG. *out malloc()ed. 0 = ok. */
 int image_encode_png(const uint32_t *bgra, int w, int h, uint8_t **out, size_t *outlen);
 

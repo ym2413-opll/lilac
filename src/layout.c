@@ -273,10 +273,21 @@ static void measure_cell_widths(LayCtx *ctx, const Run *runs, int nruns, float b
         }
         if (run->type == RN_IMAGE) {
             float iw = 60.0f;
+            float imgMinW;
+            if (run->img && !run->img->failed && run->img->w > 0 && run->img->h > 0) {
+                if (run->width > 0) iw = run->width;
+                else if (run->height > 0) iw = (float)run->img->w * (run->height / (float)run->img->h);
+                else iw = (float)run->img->w;
+            } else if (run->width > 0) {
+                iw = run->width;
+            }
+            imgMinW = (iw < 60.0f) ? iw : 60.0f;
             if (curTokW > minW) minW = curTokW;
             curTokW = 0.0f;
-            if (iw > minW) minW = iw;
-            curLineW += iw;
+            if (imgMinW > minW) minW = imgMinW;
+            if (curLineW > prefW) prefW = curLineW;
+            if (iw > prefW) prefW = iw;
+            curLineW = 0.0f;
             totalW += iw;
             continue;
         }
@@ -739,6 +750,160 @@ static void layout_inline_runs(LayCtx *ctx, const Run *runs, int nruns, float x0
 
 /* ---------------- Block Layout ---------------- */
 
+static void buf_put_utf8_trunc(Buf *b, const char *s, int len, int maxBytes)
+{
+    int cut;
+    if (!s) return;
+    if (len < 0) len = (int)strlen(s);
+    if (len <= maxBytes) {
+        buf_put(b, s, (size_t)len);
+        return;
+    }
+    cut = maxBytes;
+    while (cut > 0 && ((unsigned char)s[cut] & 0xC0) == 0x80) cut--;
+    if (cut > 0) buf_put(b, s, (size_t)cut);
+    buf_puts(b, "...");
+}
+
+static void layout_block_images(LayCtx *ctx, const Run *runs, int nruns,
+                                float x, float w, int align, float *outHeight)
+{
+    const Theme *th = ctx->th;
+    float initialY = ctx->curY;
+    int i;
+
+    for (i = 0; i < nruns; i++) {
+        if (runs[i].type == RN_IMAGE) {
+            const Run *r = &runs[i];
+            if (r->img && !r->img->failed && r->img->w > 0 && r->img->h > 0) {
+                float iw = (float)r->img->w;
+                float ih = (float)r->img->h;
+                float dispW = iw, dispH = ih;
+                float imgX = x;
+
+                if (r->width > 0 && r->height > 0) {
+                    dispW = r->width;
+                    dispH = r->height;
+                } else if (r->width > 0) {
+                    dispW = r->width;
+                    dispH = ih * (dispW / iw);
+                } else if (r->height > 0) {
+                    dispH = r->height;
+                    dispW = iw * (dispH / ih);
+                }
+
+                if (dispW > w) {
+                    dispH = dispH * (w / dispW);
+                    dispW = w;
+                }
+
+                check_page_space(ctx, dispH + 8.0f);
+                if (align == AL_CENTER) imgX = x + (w - dispW) * 0.5f;
+                else if (align == AL_RIGHT) imgX = x + (w - dispW);
+
+                {
+                    Item *it = add_item(ctx, IT_IMAGE, 1);
+                    it->x = imgX;
+                    it->y = ctx->curY;
+                    it->w = dispW;
+                    it->h = dispH;
+                    it->img = r->img;
+                    if (r->link >= 0) add_link_area(ctx, imgX, ctx->curY, dispW, dispH, r->link);
+                }
+                lay_record_first_line(ctx, ctx->curY + min(dispH, ctx->baseSize), ctx->baseSize);
+                ctx->curY += dispH + 8.0f;
+            } else {
+                Buf msg = {0};
+                const char *src = (r->src && r->src[0]) ? r->src : NULL;
+                float padX = 10.0f, padY = 8.0f;
+                float boxStartY;
+                int startPage;
+                int bgIdx, borderIdx;
+                Run errRun = {0};
+                float innerW = (w > padX * 2 + 20.0f) ? (w - padX * 2) : 20.0f;
+
+                if (r->img && r->img->pending) {
+                    if (r->img->key && (!ascii_nicmp(r->img->key, "http://", 7) ||
+                                        !ascii_nicmp(r->img->key, "https://", 8))) {
+                        buf_puts(&msg, "원격 이미지 (자동 로드 비활성화): ");
+                    } else {
+                        buf_puts(&msg, "보안상 네트워크 경로 이미지는 불러올 수 없습니다: ");
+                    }
+                    if (src) buf_put_utf8_trunc(&msg, src, -1, 160);
+                } else if (r->img && r->img->failed == IMG_FAIL_DECODE) {
+                    buf_puts(&msg, "이미지를 디코딩할 수 없습니다: ");
+                    if (src) buf_put_utf8_trunc(&msg, src, -1, 160);
+                } else if (r->img && r->img->failed == IMG_FAIL_BLOCKED) {
+                    buf_puts(&msg, "보안상 이미지를 불러올 수 없습니다: ");
+                    if (src) buf_put_utf8_trunc(&msg, src, -1, 160);
+                } else {
+                    if (src) {
+                        buf_puts(&msg, "이미지를 찾을 수 없습니다: ");
+                        buf_put_utf8_trunc(&msg, src, -1, 160);
+                    } else {
+                        buf_puts(&msg, "이미지 경로가 비어 있습니다.");
+                    }
+                }
+                if (r->text && r->text[0]) {
+                    buf_puts(&msg, " (");
+                    buf_put_utf8_trunc(&msg, r->text, r->len, 160);
+                    buf_putc(&msg, ')');
+                }
+
+                check_page_space(ctx, ctx->baseSize * 2.5f);
+                boxStartY = ctx->curY;
+                startPage = ctx->curPage;
+
+                bgIdx = ctx->L->nitems;
+                {
+                    Item *bg = add_item(ctx, IT_FILL, 0);
+                    bg->x = x;
+                    bg->y = boxStartY;
+                    bg->w = w;
+                    bg->h = ctx->baseSize * 2.0f;
+                    bg->radius = 4.0f;
+                    bg->color = th->alert[AL_CAUTION].bg;
+                }
+                borderIdx = ctx->L->nitems;
+                {
+                    Item *border = add_item(ctx, IT_STROKE, 1);
+                    border->x = x;
+                    border->y = boxStartY;
+                    border->w = w;
+                    border->h = ctx->baseSize * 2.0f;
+                    border->radius = 4.0f;
+                    border->lw = 1.0f;
+                    border->color = th->alert[AL_CAUTION].bar;
+                }
+
+                ctx->curY += padY;
+                errRun.type = RN_TEXT;
+                errRun.link = -1;
+                errRun.color = th->alert[AL_CAUTION].bar;
+                errRun.text = msg.p ? msg.p : "";
+                errRun.len = (int)msg.n;
+                layout_inline_runs(ctx, &errRun, 1, x + padX, innerW, AL_DEFAULT,
+                                   ctx->baseSize * 0.90f, 1.35f, NULL);
+                ctx->curY += padY;
+
+                if (ctx->curPage == startPage) {
+                    ctx->L->items[bgIdx].h = ctx->curY - boxStartY;
+                    ctx->L->items[borderIdx].h = ctx->curY - boxStartY;
+                } else {
+                    float endY = ctx->pageBottom - boxStartY;
+                    if (endY < ctx->baseSize * 2.0f) endY = ctx->baseSize * 2.0f;
+                    ctx->L->items[bgIdx].h = endY;
+                    ctx->L->items[borderIdx].h = endY;
+                }
+                ctx->curY += 8.0f;
+                buf_free(&msg);
+            }
+        }
+    }
+
+    if (outHeight) *outHeight = ctx->curY - initialY;
+}
+
 static void layout_block(LayCtx *ctx, Block *b, float x, float w);
 
 static void layout_children(LayCtx *ctx, Block *b, float x, float w, float spacing)
@@ -831,6 +996,7 @@ static void layout_block(LayCtx *ctx, Block *b, float x, float w)
             free(title);
         }
 
+        layout_block_images(ctx, b->runs, b->nruns, x, w, b->align, NULL);
         layout_inline_runs(ctx, b->runs, b->nruns, x, w, b->align, ctx->baseSize * scale, 1.25f, NULL);
 
         if (b->level == 1 || b->level == 2) {
@@ -848,51 +1014,7 @@ static void layout_block(LayCtx *ctx, Block *b, float x, float w)
     }
 
     case BK_PARAGRAPH: {
-        int i;
-        /* Check if paragraph has images */
-        for (i = 0; i < b->nruns; i++) {
-            if (b->runs[i].type == RN_IMAGE) {
-                Run *r = &b->runs[i];
-                if (r->img && !r->img->failed && r->img->w > 0 && r->img->h > 0) {
-                    float iw = (float)r->img->w;
-                    float ih = (float)r->img->h;
-                    float dispW = iw, dispH = ih;
-                    float imgX = x;
-
-                    if (r->width > 0 && r->height > 0) {
-                        dispW = r->width;
-                        dispH = r->height;
-                    } else if (r->width > 0) {
-                        dispW = r->width;
-                        dispH = ih * (dispW / iw);
-                    } else if (r->height > 0) {
-                        dispH = r->height;
-                        dispW = iw * (dispH / ih);
-                    }
-
-                    if (dispW > w) {
-                        dispH = dispH * (w / dispW);
-                        dispW = w;
-                    }
-
-                    check_page_space(ctx, dispH + 8.0f);
-                    if (b->align == AL_CENTER) imgX = x + (w - dispW) * 0.5f;
-                    else if (b->align == AL_RIGHT) imgX = x + (w - dispW);
-
-                    {
-                        Item *it = add_item(ctx, IT_IMAGE, 1);
-                        it->x = imgX;
-                        it->y = ctx->curY;
-                        it->w = dispW;
-                        it->h = dispH;
-                        it->img = r->img;
-                        if (r->link >= 0) add_link_area(ctx, imgX, ctx->curY, dispW, dispH, r->link);
-                    }
-                    lay_record_first_line(ctx, ctx->curY + min(dispH, ctx->baseSize), ctx->baseSize);
-                    ctx->curY += dispH + 8.0f;
-                }
-            }
-        }
+        layout_block_images(ctx, b->runs, b->nruns, x, w, b->align, NULL);
         layout_inline_runs(ctx, b->runs, b->nruns, x, w, b->align, ctx->baseSize, 1.4f, NULL);
         if (!b->tight) ctx->curY += 4.0f;
         break;
@@ -1121,6 +1243,7 @@ static void layout_block(LayCtx *ctx, Block *b, float x, float w)
 
     case BK_LI:
         if (b->nruns > 0) {
+            layout_block_images(ctx, b->runs, b->nruns, x, w, AL_DEFAULT, NULL);
             layout_inline_runs(ctx, b->runs, b->nruns, x, w, AL_DEFAULT, ctx->baseSize, 1.4f, NULL);
         }
         layout_children(ctx, b, x, w, 4.0f);
@@ -1455,11 +1578,13 @@ static void layout_block(LayCtx *ctx, Block *b, float x, float w)
                 Block *td = tr->kids[c];
                 float cellX = colX[c] + cellPadX;
                 float cellW = colW[c] - cellPadX * 2.0f;
-                float cellH = 0;
+                float imgH = 0, textH = 0, cellH = 0;
                 if (cellW < 8.0f) cellW = 8.0f;
                 ctx->curY = rowStartY + 5.0f;
+                layout_block_images(ctx, td->runs, td->nruns, cellX, cellW, td->align, &imgH);
                 layout_inline_runs(ctx, td->runs, td->nruns, cellX, cellW, td->align,
-                                   cellFontSize, 1.35f, &cellH);
+                                   cellFontSize, 1.35f, &textH);
+                cellH = imgH + textH;
                 if (cellH + 10.0f > maxCellH) maxCellH = cellH + 10.0f;
             }
             ctx->isPaged = savedPaged;

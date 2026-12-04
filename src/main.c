@@ -1752,6 +1752,8 @@ static void render_display_list(HDC hdc, const DocPane *pane, int viewW, int vie
 
     SetBkMode(hdc, TRANSPARENT);
     SetTextAlign(hdc, TA_BASELINE | TA_LEFT);
+    SetStretchBltMode(hdc, HALFTONE);
+    SetBrushOrgEx(hdc, 0, 0, NULL);
 
     for (layer = 0; layer < 2; layer++) {
         for (i = 0; i < L->nitems; i++) {
@@ -1853,18 +1855,37 @@ static void render_display_list(HDC hdc, const DocPane *pane, int viewW, int vie
             case IT_IMAGE: {
                 Image *img = it->img;
                 if (img && img->w > 0 && img->h > 0 && img->pixels) {
-                    BITMAPINFO bi = {0};
-                    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-                    bi.bmiHeader.biWidth = img->w;
-                    bi.bmiHeader.biHeight = -img->h; /* top-down */
-                    bi.bmiHeader.biPlanes = 1;
-                    bi.bmiHeader.biBitCount = 32;
-                    bi.bmiHeader.biCompression = BI_RGB;
+                    int dx = (int)round(it->x);
+                    int dy = (int)round(drawY);
+                    int dw = (int)round(it->w);
+                    int dh = (int)round(it->h);
+                    if (dw > 0 && dh > 0) {
+                        HBITMAP hbm = img->hasAlpha ? (HBITMAP)image_get_hbm(img) : NULL;
+                        if (hbm) {
+                            HDC memDC = CreateCompatibleDC(hdc);
+                            if (memDC) {
+                                HGDIOBJ oldBm = SelectObject(memDC, hbm);
+                                BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+                                AlphaBlend(hdc, dx, dy, dw, dh, memDC, 0, 0, img->w, img->h, bf);
+                                SelectObject(memDC, oldBm);
+                                DeleteDC(memDC);
+                                break;
+                            }
+                        }
+                        {
+                            BITMAPINFO bi = {0};
+                            bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                            bi.bmiHeader.biWidth = img->w;
+                            bi.bmiHeader.biHeight = -img->h; /* top-down */
+                            bi.bmiHeader.biPlanes = 1;
+                            bi.bmiHeader.biBitCount = 32;
+                            bi.bmiHeader.biCompression = BI_RGB;
 
-                    StretchDIBits(hdc,
-                                  (int)round(it->x), (int)round(drawY), (int)round(it->w), (int)round(it->h),
-                                  0, 0, img->w, img->h,
-                                  img->pixels, &bi, DIB_RGB_COLORS, SRCCOPY);
+                            StretchDIBits(hdc, dx, dy, dw, dh,
+                                          0, 0, img->w, img->h,
+                                          img->pixels, &bi, DIB_RGB_COLORS, SRCCOPY);
+                        }
+                    }
                 }
                 break;
             }
@@ -3411,7 +3432,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         case IDM_HELP_ABOUT:
             MessageBoxW(hWnd,
                         L"Lilac the Markdown Viewer\n\n"
-                        L"by ym2413-opll, Version 1.5.0.\n",
+                        L"by ym2413-opll, Version 1.5.1.\n",
                         L"정보", MB_OK | MB_ICONINFORMATION);
             return 0;
         }

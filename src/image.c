@@ -68,9 +68,41 @@ static int detect_format(const uint8_t *data, size_t size)
     return IMG_OTHER;
 }
 
+static int is_supported_image_magic(const uint8_t *data, size_t size)
+{
+    if (!data || size < 2) return 0;
+    if (size >= 8 && !memcmp(data, "\x89PNG\r\n\x1a\n", 8)) return 1;
+    if (size >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF) return 1;
+    if (size >= 6 && (!memcmp(data, "GIF87a", 6) || !memcmp(data, "GIF89a", 6))) return 1;
+    if (data[0] == 'B' && data[1] == 'M') return 1;
+    if (size >= 4 && ((data[0] == 'I' && data[1] == 'I' && data[2] == 42 && data[3] == 0) ||
+                      (data[0] == 'M' && data[1] == 'M' && data[2] == 0 && data[3] == 42))) return 1;
+    if (size >= 12 && !memcmp(data, "RIFF", 4) && !memcmp(data + 8, "WEBP", 4)) return 1;
+    if (size >= 4 && data[0] == 0 && data[1] == 0 && data[2] == 1 && data[3] == 0) return 1;
+    return 0;
+}
+
+static int is_allowed_image_ext(const char *path)
+{
+    static const char *const exts[] = {
+        ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tif", ".tiff", ".webp", ".ico"
+    };
+    const char *name;
+    const char *dot;
+    size_t i;
+    if (!path || !path[0]) return 0;
+    name = path_name(path);
+    dot = strrchr(name, '.');
+    if (!dot) return 0;
+    for (i = 0; i < sizeof(exts) / sizeof(exts[0]); i++) {
+        if (!ascii_icmp(dot, exts[i])) return 1;
+    }
+    return 0;
+}
+
 int image_decode(Image *img, const uint8_t *data, size_t size)
 {
-    IWICImagingFactory *factory = get_wic_factory();
+    IWICImagingFactory *factory = NULL;
     IWICStream *stream = NULL;
     IWICBitmapDecoder *decoder = NULL;
     IWICBitmapFrameDecode *frame = NULL;
@@ -81,23 +113,28 @@ int image_decode(Image *img, const uint8_t *data, size_t size)
     int hasAlpha = 0;
     size_t i, total;
 
-    if (!factory || !data || !size || size > 0x10000000u) { img->failed = 1; return -1; }
+    if (!data || !size || size > 0x02000000u || !is_supported_image_magic(data, size)) {
+        img->failed = IMG_FAIL_DECODE;
+        return -1;
+    }
+    factory = get_wic_factory();
+    if (!factory) { img->failed = IMG_FAIL_DECODE; return -1; }
     img->format = detect_format(data, size);
 
     hr = factory->lpVtbl->CreateStream(factory, &stream);
-    if (FAILED(hr)) { img->failed = 1; return -1; }
+    if (FAILED(hr)) { img->failed = IMG_FAIL_DECODE; return -1; }
     hr = stream->lpVtbl->InitializeFromMemory(stream, (WICInProcPointer)data, (DWORD)size);
-    if (FAILED(hr)) { stream->lpVtbl->Release(stream); img->failed = 1; return -1; }
+    if (FAILED(hr)) { stream->lpVtbl->Release(stream); img->failed = IMG_FAIL_DECODE; return -1; }
 
     hr = factory->lpVtbl->CreateDecoderFromStream(factory, (IStream *)stream, NULL,
                                                   WICDecodeMetadataCacheOnDemand, &decoder);
-    if (FAILED(hr)) { stream->lpVtbl->Release(stream); img->failed = 1; return -1; }
+    if (FAILED(hr)) { stream->lpVtbl->Release(stream); img->failed = IMG_FAIL_DECODE; return -1; }
 
     hr = decoder->lpVtbl->GetFrame(decoder, 0, &frame);
     if (FAILED(hr)) {
         decoder->lpVtbl->Release(decoder);
         stream->lpVtbl->Release(stream);
-        img->failed = 1;
+        img->failed = IMG_FAIL_DECODE;
         return -1;
     }
 
@@ -106,7 +143,7 @@ int image_decode(Image *img, const uint8_t *data, size_t size)
         frame->lpVtbl->Release(frame);
         decoder->lpVtbl->Release(decoder);
         stream->lpVtbl->Release(stream);
-        img->failed = 1;
+        img->failed = IMG_FAIL_DECODE;
         return -1;
     }
 
@@ -119,7 +156,7 @@ int image_decode(Image *img, const uint8_t *data, size_t size)
         frame->lpVtbl->Release(frame);
         decoder->lpVtbl->Release(decoder);
         stream->lpVtbl->Release(stream);
-        img->failed = 1;
+        img->failed = IMG_FAIL_DECODE;
         return -1;
     }
 
@@ -129,7 +166,7 @@ int image_decode(Image *img, const uint8_t *data, size_t size)
         frame->lpVtbl->Release(frame);
         decoder->lpVtbl->Release(decoder);
         stream->lpVtbl->Release(stream);
-        img->failed = 1;
+        img->failed = IMG_FAIL_DECODE;
         return -1;
     }
 
@@ -139,7 +176,7 @@ int image_decode(Image *img, const uint8_t *data, size_t size)
         frame->lpVtbl->Release(frame);
         decoder->lpVtbl->Release(decoder);
         stream->lpVtbl->Release(stream);
-        img->failed = 1;
+        img->failed = IMG_FAIL_DECODE;
         return -1;
     }
 
@@ -151,7 +188,7 @@ int image_decode(Image *img, const uint8_t *data, size_t size)
 
     if (FAILED(hr)) {
         free(px);
-        img->failed = 1;
+        img->failed = IMG_FAIL_DECODE;
         return -1;
     }
 
@@ -711,12 +748,9 @@ Image *imagecache_get(ImageCache *c, const char *key, int allowRemote)
         }
     } else if (path_is_remote(key)) {
         /* Remote UNC or network device path: block local file I/O to prevent NTLM credential leak */
-        if (!allowRemote) {
-            img->pending = 1;
-        } else {
-            /* Block UNC SMB access even during export to prevent credential theft */
-            img->failed = 1;
-        }
+        img->failed = IMG_FAIL_BLOCKED;
+    } else if (!is_allowed_image_ext(key)) {
+        img->failed = IMG_FAIL_BLOCKED;
     } else {
         uint8_t *data = NULL;
         size_t len = 0;
@@ -731,7 +765,7 @@ Image *imagecache_get(ImageCache *c, const char *key, int allowRemote)
                 img->size = 0;
             }
         } else {
-            img->failed = 1;
+            img->failed = IMG_FAIL_NOT_FOUND;
         }
     }
     return img;
@@ -817,4 +851,42 @@ int image_encode_png(const uint32_t *bgra, int w, int h, uint8_t **out, size_t *
     *out = (uint8_t *)b.p;
     *outlen = b.n;
     return 0;
+}
+
+void *image_get_hbm(Image *img)
+{
+    BITMAPINFO bi;
+    uint32_t *dst = NULL;
+    HBITMAP hbm;
+    size_t i, total;
+
+    if (!img || !img->pixels || img->w <= 0 || img->h <= 0) return NULL;
+    if (img->hbm) return img->hbm;
+
+    memset(&bi, 0, sizeof(bi));
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = img->w;
+    bi.bmiHeader.biHeight = -img->h; /* top-down */
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+
+    hbm = CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, (void **)&dst, NULL, 0);
+    if (!hbm || !dst) {
+        if (hbm) DeleteObject(hbm);
+        return NULL;
+    }
+
+    total = (size_t)img->w * (size_t)img->h;
+    for (i = 0; i < total; i++) {
+        uint32_t c = img->pixels[i];
+        uint32_t a = (c >> 24) & 0xFF;
+        uint32_t r = (((c >> 16) & 0xFF) * a + 127) / 255;
+        uint32_t g = (((c >> 8) & 0xFF) * a + 127) / 255;
+        uint32_t b = ((c & 0xFF) * a + 127) / 255;
+        dst[i] = (a << 24) | (r << 16) | (g << 8) | b;
+    }
+
+    img->hbm = hbm;
+    return img->hbm;
 }
