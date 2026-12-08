@@ -575,6 +575,34 @@ static int cmp_pdf_cmap_entry(const void *a, const void *b)
     return (ea->gid < eb->gid) ? -1 : (ea->gid > eb->gid ? 1 : 0);
 }
 
+static void pdf_put_round_rect_path(Buf *b, float x, float y, float w, float h, float rad)
+{
+    float r = rad;
+    float k;
+    if (r > w * 0.5f) r = w * 0.5f;
+    if (r > h * 0.5f) r = h * 0.5f;
+    k = r * 0.55228475f;
+    buf_printf(b,
+        "%.3f %.3f m\n"
+        "%.3f %.3f l\n"
+        "%.3f %.3f %.3f %.3f %.3f %.3f c\n"
+        "%.3f %.3f l\n"
+        "%.3f %.3f %.3f %.3f %.3f %.3f c\n"
+        "%.3f %.3f l\n"
+        "%.3f %.3f %.3f %.3f %.3f %.3f c\n"
+        "%.3f %.3f l\n"
+        "%.3f %.3f %.3f %.3f %.3f %.3f c h\n",
+        x + r, y,
+        x + w - r, y,
+        x + w - r + k, y, x + w, y + r - k, x + w, y + r,
+        x + w, y + h - r,
+        x + w, y + h - r + k, x + w - r + k, y + h, x + w - r, y + h,
+        x + r, y + h,
+        x + r - k, y + h, x, y + h - r + k, x, y + h - r,
+        x, y + r,
+        x, y + r - k, x + r - k, y, x + r, y);
+}
+
 int pdf_write(const Layout *L, const char *path, char *err, int errcap)
 {
     PdfWriter pw;
@@ -874,7 +902,13 @@ int pdf_write(const Layout *L, const char *path, char *err, int errcap)
                         float y = ptH - (it->y + it->h) * 0.75f;
                         float w = it->w * 0.75f;
                         float h = it->h * 0.75f;
-                        buf_printf(&content, "%.3f %.3f %.3f rg %.3f %.3f %.3f %.3f re f\n", r, g, b, x, y, w, h);
+                        if (it->radius > 0.5f) {
+                            buf_printf(&content, "%.3f %.3f %.3f rg\n", r, g, b);
+                            pdf_put_round_rect_path(&content, x, y, w, h, it->radius * 0.75f);
+                            buf_puts(&content, "f\n");
+                        } else {
+                            buf_printf(&content, "%.3f %.3f %.3f rg %.3f %.3f %.3f %.3f re f\n", r, g, b, x, y, w, h);
+                        }
                         break;
                     }
 
@@ -886,8 +920,14 @@ int pdf_write(const Layout *L, const char *path, char *err, int errcap)
                         float y = ptH - (it->y + it->h) * 0.75f;
                         float w = it->w * 0.75f;
                         float h = it->h * 0.75f;
-                        buf_printf(&content, "%.3f %.3f %.3f RG %.3f w %.3f %.3f %.3f %.3f re S\n",
-                                   r, g, b, it->lw * 0.75f, x, y, w, h);
+                        if (it->radius > 0.5f) {
+                            buf_printf(&content, "%.3f %.3f %.3f RG %.3f w 1 j\n", r, g, b, it->lw * 0.75f);
+                            pdf_put_round_rect_path(&content, x, y, w, h, it->radius * 0.75f);
+                            buf_puts(&content, "S\n");
+                        } else {
+                            buf_printf(&content, "%.3f %.3f %.3f RG %.3f w %.3f %.3f %.3f %.3f re S\n",
+                                       r, g, b, it->lw * 0.75f, x, y, w, h);
+                        }
                         break;
                     }
 
@@ -899,7 +939,7 @@ int pdf_write(const Layout *L, const char *path, char *err, int errcap)
                         float y1 = ptH - it->y * 0.75f;
                         float x2 = (it->x + it->w) * 0.75f;
                         float y2 = ptH - (it->y + it->h) * 0.75f;
-                        buf_printf(&content, "%.3f %.3f %.3f RG %.3f w %.3f %.3f m %.3f %.3f l S\n",
+                        buf_printf(&content, "%.3f %.3f %.3f RG %.3f w 1 J 1 j %.3f %.3f m %.3f %.3f l S\n",
                                    r, g, b, it->lw * 0.75f, x1, y1, x2, y2);
                         break;
                     }
@@ -924,6 +964,49 @@ int pdf_write(const Layout *L, const char *path, char *err, int errcap)
                                    cx - kx, cy + ry, cx - rx, cy + ky, cx - rx, cy,
                                    cx - rx, cy - ky, cx - kx, cy - ry, cx, cy - ry,
                                    cx + kx, cy - ry, cx + rx, cy - ky, cx + rx, cy);
+                        break;
+                    }
+
+                    case IT_CIRCLE: {
+                        float r = (float)((it->color >> 16) & 0xFF) / 255.0f;
+                        float g = (float)((it->color >> 8) & 0xFF) / 255.0f;
+                        float b = (float)(it->color & 0xFF) / 255.0f;
+                        float x = it->x * 0.75f;
+                        float y = ptH - (it->y + it->h) * 0.75f;
+                        float w = it->w * 0.75f;
+                        float h = it->h * 0.75f;
+                        float cx = x + w * 0.5f, cy = y + h * 0.5f, rx = w * 0.5f, ry = h * 0.5f;
+                        float kx = rx * 0.55228475f, ky = ry * 0.55228475f;
+                        buf_printf(&content, "%.3f %.3f %.3f RG %.3f w\n"
+                                             "%.3f %.3f m %.3f %.3f %.3f %.3f %.3f %.3f c\n"
+                                             "%.3f %.3f %.3f %.3f %.3f %.3f c\n"
+                                             "%.3f %.3f %.3f %.3f %.3f %.3f c\n"
+                                             "%.3f %.3f %.3f %.3f %.3f %.3f c S\n",
+                                   r, g, b, it->lw * 0.75f,
+                                   cx + rx, cy, cx + rx, cy + ky, cx + kx, cy + ry, cx, cy + ry,
+                                   cx - kx, cy + ry, cx - rx, cy + ky, cx - rx, cy,
+                                   cx - rx, cy - ky, cx - kx, cy - ry, cx, cy - ry,
+                                   cx + kx, cy - ry, cx + rx, cy - ky, cx + rx, cy);
+                        break;
+                    }
+
+                    case IT_POLY: {
+                        if (it->pts && it->npts >= 3) {
+                            float r = (float)((it->color >> 16) & 0xFF) / 255.0f;
+                            float g = (float)((it->color >> 8) & 0xFF) / 255.0f;
+                            float b = (float)(it->color & 0xFF) / 255.0f;
+                            int k;
+                            if (it->flags & IF_POLY_STROKE) {
+                                buf_printf(&content, "%.3f %.3f %.3f RG %.3f w 1 j\n", r, g, b, it->lw * 0.75f);
+                            } else {
+                                buf_printf(&content, "%.3f %.3f %.3f rg\n", r, g, b);
+                            }
+                            buf_printf(&content, "%.3f %.3f m\n", it->pts[0] * 0.75f, ptH - it->pts[1] * 0.75f);
+                            for (k = 1; k < it->npts; k++) {
+                                buf_printf(&content, "%.3f %.3f l\n", it->pts[k * 2] * 0.75f, ptH - it->pts[k * 2 + 1] * 0.75f);
+                            }
+                            buf_puts(&content, (it->flags & IF_POLY_STROKE) ? "h S\n" : "h f\n");
+                        }
                         break;
                     }
 

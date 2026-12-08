@@ -28,7 +28,7 @@ if not exist build\obj mkdir build\obj
 set "CFLAGS=/nologo /c /utf-8 /W3 /MT /O2 /GS /guard:cf /DUNICODE /D_UNICODE /D_CRT_SECURE_NO_WARNINGS"
 if /i "%1"=="debug" set "CFLAGS=/nologo /c /utf-8 /W3 /MTd /Od /Zi /DUNICODE /D_UNICODE /D_CRT_SECURE_NO_WARNINGS"
 
-set "LIBS=user32.lib gdi32.lib comdlg32.lib comctl32.lib shell32.lib shlwapi.lib ole32.lib oleaut32.lib uuid.lib windowscodecs.lib advapi32.lib msimg32.lib winhttp.lib ws2_32.lib winspool.lib"
+set "LIBS=user32.lib gdi32.lib gdiplus.lib comdlg32.lib comctl32.lib shell32.lib shlwapi.lib ole32.lib oleaut32.lib uuid.lib windowscodecs.lib advapi32.lib msimg32.lib winhttp.lib ws2_32.lib winspool.lib"
 
 rem Sync icon.ico if placed in the project root
 if exist icon.ico copy /y icon.ico res\icon.ico >nul

@@ -13,6 +13,7 @@
 #include "layout.h"
 #include "syntax.h"
 #include "math.h"
+#include "mermaid.h"
 
 /* ---------------- Palette ---------------- */
 typedef struct Theme {
@@ -243,6 +244,37 @@ static int is_cjk(uint32_t cp)
            (cp >= 0x2E80 && cp <= 0x9FFF) ||   /* CJK Radicals, Symbols, CJK Unified Ideographs */
            (cp >= 0xAC00 && cp <= 0xD7AF) ||   /* Hangul Syllables */
            (cp >= 0xF900 && cp <= 0xFAFF);     /* CJK Compatibility */
+}
+
+/* Line-start prohibited (행두 금칙): punctuation/closing brackets that must not start a wrapped line */
+static int is_no_line_start(uint32_t cp)
+{
+    switch (cp) {
+    case '.': case ',': case ';': case ':': case '!': case '?':
+    case ')': case ']': case '}': case '>': case '%': case '~':
+    case 0x00B7: case 0x00BB: case 0x2019: case 0x201D: case 0x2026:
+    case 0x3001: case 0x3002: case 0x3009: case 0x300B: case 0x300D:
+    case 0x300F: case 0x3011: case 0xFF01: case 0xFF09: case 0xFF0C:
+    case 0xFF0E: case 0xFF1A: case 0xFF1B: case 0xFF1F: case 0xFF3D:
+    case 0xFF5D: case 0xFF5E:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/* Line-end prohibited (행말 금칙): opening brackets/quotes that should stay with the following character */
+static int is_no_line_end(uint32_t cp)
+{
+    switch (cp) {
+    case '(': case '[': case '{': case '<':
+    case 0x00AB: case 0x2018: case 0x201C:
+    case 0x3008: case 0x300A: case 0x300C: case 0x300E: case 0x3010:
+    case 0xFF08: case 0xFF3B: case 0xFF5B:
+        return 1;
+    default:
+        return 0;
+    }
 }
 
 /* Measure unbreakable minimum width, preferred single-line width, and wrapped width sum
@@ -535,15 +567,25 @@ static void layout_inline_runs(LayCtx *ctx, const Run *runs, int nruns, float x0
                     if (lastBreak > start) {
                         end = lastBreak;
                         curW = lastBreakW;
+                    } else if (is_no_line_start(c) && end > start + 1) {
+                        /* Avoid orphaning a trailing period/punctuation even on forced mid-word break */
+                        end--;
+                        curW -= glyphs[end].adv;
                     }
                     break;
                 }
                 curW += glyphs[end].adv;
 
-                /* Potential break opportunity: after space, CJK character, or inline math box */
-                if (c == ' ' || is_cjk(c) || glyphs[end].math != NULL) {
-                    lastBreak = end + 1;
-                    lastBreakW = curW;
+                /* Potential break opportunity: after space, CJK, math box, or closing punctuation,
+                 * respecting Korean/CJK Kinsoku (never break before '.' / ',' / closing brackets,
+                 * and never break right after opening brackets). */
+                {
+                    uint32_t nextCp = (end + 1 < nGlyphs) ? glyphs[end + 1].cp : 0;
+                    int canAfter = (c == ' ' || is_cjk(c) || glyphs[end].math != NULL || is_no_line_start(c));
+                    if (canAfter && !is_no_line_end(c) && (nextCp == 0 || !is_no_line_start(nextCp))) {
+                        lastBreak = end + 1;
+                        lastBreakW = curW;
+                    }
                 }
                 end++;
             }
@@ -1250,6 +1292,24 @@ static void layout_block(LayCtx *ctx, Block *b, float x, float w)
         break;
 
     case BK_CODE: {
+        if (b->lang && !ascii_icmp(b->lang, "mermaid") && b->text && b->textlen > 0) {
+            MermaidTheme mth;
+            MermaidDiagram *md;
+            mermaid_theme_init(&mth, ctx->th == &g_dark);
+            md = mermaid_layout(&ctx->L->arena, b->text, b->textlen, w, ctx->baseSize, &mth);
+            if (md) {
+                float mx = x + (w > md->width ? (w - md->width) * 0.5f : 0.0f);
+                check_page_space(ctx, md->height);
+                mermaid_emit(md, ctx->L, ctx->curPage, mx, ctx->curY);
+                lay_record_first_line(ctx, ctx->curY + ctx->baseSize, ctx->baseSize);
+                ctx->curY += md->height + 6.0f;
+                if (ctx->L->text && ctx->L->textlen > 0 && ctx->L->text[ctx->L->textlen - 1] != '\n') {
+                    ltext_put_cp(ctx->L, '\n');
+                }
+                break;
+            }
+        }
+        {
         float pad = 10.0f;
         float startY;
         int startPage;
@@ -1420,6 +1480,7 @@ static void layout_block(LayCtx *ctx, Block *b, float x, float w)
         L->items[bgIdx].h = ctx->curY - startY;
         L->items[borderIdx].h = ctx->curY - startY;
         ctx->curY += 8.0f;
+        }
         break;
     }
 

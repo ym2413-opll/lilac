@@ -26,11 +26,13 @@ typedef enum ItemType {
     IT_IMAGE,       /* image scaled into (x,y,w,h) */
     IT_DISC,        /* filled ellipse in box (x,y,w,h) */
     IT_CIRCLE,      /* stroked ellipse in box (x,y,w,h), width lw */
-    IT_CHECK        /* check mark polyline inside box (x,y,w,h), width lw */
+    IT_CHECK,       /* check mark polyline inside box (x,y,w,h), width lw */
+    IT_POLY         /* filled (default) or stroked (IF_POLY_STROKE) polygon: pts[2*npts] */
 } ItemType;
 
 #define IF_SYNTH_BOLD   0x01   /* emulate bold (font file is not bold) */
 #define IF_SYNTH_ITALIC 0x02   /* emulate italic (skew) */
+#define IF_POLY_STROKE  0x04   /* IT_POLY: stroke outline instead of fill */
 
 typedef struct Item {
     uint8_t   type;     /* ItemType */
@@ -55,6 +57,10 @@ typedef struct Item {
 
     /* IT_IMAGE */
     Image    *img;
+
+    /* IT_POLY */
+    float    *pts;      /* interleaved x0,y0,x1,y1,... in page coordinates */
+    int       npts;
 } Item;
 
 typedef struct LinkArea {

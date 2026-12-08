@@ -41,6 +41,11 @@ int export_png_check_overwrite(const char *path, int pageCount, char *firstConfl
 int export_png(Doc *doc, const char *path, const PngExportOptions *opt,
                int *outPagesWritten, char *err, int errcap);
 
+/* Render a single Mermaid diagram block to an in-memory PNG buffer (light monochrome theme).
+ * Returns 0 on success; *outPng is malloc()ed. */
+int export_mermaid_png_mem(const char *src, int len, int maxWidth,
+                           uint8_t **outPng, size_t *outLen, int *outW, int *outH);
+
 #ifdef __cplusplus
 }
 #endif

@@ -11,6 +11,8 @@
 #include "export.h"
 #include "font.h"
 #include "image.h"
+#include "mermaid.h"
+#include "aa_draw.h"
 #include "util.h"
 
 #define PNG_MAX_PIXELS 0x04000000ULL /* 64M pixels max per output image */
@@ -50,8 +52,8 @@ static char *build_paged_png_path(const char *basePath, int pageNum)
     return out;
 }
 
-static int render_page_to_png_file(const Layout *L, int page, int w, int h,
-                                   const char *outPath, char *err, int errcap)
+static int render_page_to_png_buf(const Layout *L, int page, int w, int h,
+                                  uint8_t **outPng, size_t *outLen, char *err, int errcap)
 {
     BITMAPINFO bi;
     HDC hdc;
@@ -65,6 +67,8 @@ static int render_page_to_png_file(const Layout *L, int page, int w, int h,
     uint8_t *pngData = NULL;
     size_t pngLen = 0;
 
+    if (outPng) *outPng = NULL;
+    if (outLen) *outLen = 0;
     if ((uint64_t)w * (uint64_t)h > PNG_MAX_PIXELS) {
         set_err(err, errcap, "문서가 너무 길어 단일 PNG로 변환할 수 없습니다. 페이지 분할 옵션을 사용해 주세요.");
         return -1;
@@ -103,109 +107,132 @@ static int render_page_to_png_file(const Layout *L, int page, int w, int h,
     SetStretchBltMode(hdc, HALFTONE);
     SetBrushOrgEx(hdc, 0, 0, NULL);
 
-    for (layer = 0; layer < 2; layer++) {
-        for (i = 0; i < L->nitems; i++) {
-            const Item *it = &L->items[i];
-            if (it->page != page || it->layer != layer) continue;
+    {
+        AaCtx aa = {0};
+        for (layer = 0; layer < 2; layer++) {
+            for (i = 0; i < L->nitems; i++) {
+                const Item *it = &L->items[i];
+                if (it->page != page || it->layer != layer) continue;
 
-            switch (it->type) {
-            case IT_FILL: {
-                HBRUSH br = CreateSolidBrush(rgb_from_u32(it->color));
-                RECT r = {round_i(it->x), round_i(it->y), round_i(it->x + it->w), round_i(it->y + it->h)};
-                if (it->radius > 0.0f) {
-                    HPEN nullPen = (HPEN)GetStockObject(NULL_PEN);
-                    HGDIOBJ oldP = SelectObject(hdc, nullPen);
-                    HGDIOBJ oldB = SelectObject(hdc, br);
-                    RoundRect(hdc, r.left, r.top, r.right, r.bottom, (int)(it->radius * 2.0f), (int)(it->radius * 2.0f));
-                    SelectObject(hdc, oldB);
-                    SelectObject(hdc, oldP);
-                } else {
-                    FillRect(hdc, &r, br);
+                if (it->type == IT_IMAGE || it->type == IT_GLYPHS) {
+                    aa_end(&aa);
+                } else if (!aa.graphics) {
+                    aa_begin(&aa, hdc);
                 }
-                DeleteObject(br);
-                break;
-            }
 
-            case IT_STROKE: {
-                int lw = round_i(it->lw);
-                HPEN pen = CreatePen(PS_SOLID, lw > 1 ? lw : 1, rgb_from_u32(it->color));
-                HGDIOBJ oldP = SelectObject(hdc, pen);
-                HGDIOBJ oldB = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-                RECT r = {round_i(it->x), round_i(it->y), round_i(it->x + it->w), round_i(it->y + it->h)};
-                if (it->radius > 0.0f) {
-                    RoundRect(hdc, r.left, r.top, r.right, r.bottom, (int)(it->radius * 2.0f), (int)(it->radius * 2.0f));
-                } else {
-                    Rectangle(hdc, r.left, r.top, r.right, r.bottom);
+                switch (it->type) {
+                case IT_FILL:
+                    if (aa.graphics) {
+                        aa_fill_round_rect(&aa, it->x, it->y, it->w, it->h, it->radius, it->color);
+                    } else {
+                        HBRUSH br = CreateSolidBrush(rgb_from_u32(it->color));
+                        RECT r = {round_i(it->x), round_i(it->y), round_i(it->x + it->w), round_i(it->y + it->h)};
+                        FillRect(hdc, &r, br);
+                        DeleteObject(br);
+                    }
+                    break;
+
+                case IT_STROKE:
+                    if (aa.graphics) {
+                        aa_stroke_round_rect(&aa, it->x, it->y, it->w, it->h, it->radius, it->lw, it->color);
+                    } else {
+                        int lw = round_i(it->lw);
+                        HPEN pen = CreatePen(PS_SOLID, lw > 1 ? lw : 1, rgb_from_u32(it->color));
+                        HGDIOBJ oldP = SelectObject(hdc, pen);
+                        HGDIOBJ oldB = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+                        RECT r = {round_i(it->x), round_i(it->y), round_i(it->x + it->w), round_i(it->y + it->h)};
+                        Rectangle(hdc, r.left, r.top, r.right, r.bottom);
+                        SelectObject(hdc, oldB);
+                        SelectObject(hdc, oldP);
+                        DeleteObject(pen);
+                    }
+                    break;
+
+                case IT_LINE:
+                    if (aa.graphics) {
+                        aa_draw_line(&aa, it->x, it->y, it->x + it->w, it->y + it->h, it->lw, it->color);
+                    } else {
+                        int lw = round_i(it->lw);
+                        HPEN pen = CreatePen(PS_SOLID, lw > 1 ? lw : 1, rgb_from_u32(it->color));
+                        HGDIOBJ oldP = SelectObject(hdc, pen);
+                        MoveToEx(hdc, round_i(it->x), round_i(it->y), NULL);
+                        LineTo(hdc, round_i(it->x + it->w), round_i(it->y + it->h));
+                        SelectObject(hdc, oldP);
+                        DeleteObject(pen);
+                    }
+                    break;
+
+                case IT_DISC:
+                    if (aa.graphics) {
+                        aa_fill_ellipse(&aa, it->x, it->y, it->w > 2.0f ? it->w : 2.0f, it->h > 2.0f ? it->h : 2.0f, it->color);
+                    } else {
+                        HBRUSH br = CreateSolidBrush(rgb_from_u32(it->color));
+                        HPEN nullPen = (HPEN)GetStockObject(NULL_PEN);
+                        HGDIOBJ oldP = SelectObject(hdc, nullPen);
+                        HGDIOBJ oldB = SelectObject(hdc, br);
+                        int ix = round_i(it->x), iy = round_i(it->y);
+                        int iw = round_i(it->w), ih = round_i(it->h);
+                        if (iw < 2) iw = 2;
+                        if (ih < 2) ih = 2;
+                        Ellipse(hdc, ix, iy, ix + iw, iy + ih);
+                        SelectObject(hdc, oldB);
+                        SelectObject(hdc, oldP);
+                        DeleteObject(br);
+                    }
+                    break;
+
+                case IT_CIRCLE:
+                    if (aa.graphics) {
+                        aa_stroke_ellipse(&aa, it->x, it->y, it->w > 2.0f ? it->w : 2.0f, it->h > 2.0f ? it->h : 2.0f, it->lw, it->color);
+                    } else {
+                        int lw = round_i(it->lw);
+                        HPEN pen = CreatePen(PS_SOLID, lw > 1 ? lw : 1, rgb_from_u32(it->color));
+                        HGDIOBJ oldP = SelectObject(hdc, pen);
+                        HGDIOBJ oldB = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+                        int ix = round_i(it->x), iy = round_i(it->y);
+                        int iw = round_i(it->w), ih = round_i(it->h);
+                        if (iw < 2) iw = 2;
+                        if (ih < 2) ih = 2;
+                        Ellipse(hdc, ix, iy, ix + iw, iy + ih);
+                        SelectObject(hdc, oldB);
+                        SelectObject(hdc, oldP);
+                        DeleteObject(pen);
+                    }
+                    break;
+
+                case IT_POLY:
+                    if (aa.graphics && it->pts && it->npts >= 3) {
+                        if (it->flags & IF_POLY_STROKE) {
+                            aa_stroke_poly(&aa, it->pts, it->npts, it->lw, it->color);
+                        } else {
+                            aa_fill_poly(&aa, it->pts, it->npts, it->color);
+                        }
+                    }
+                    break;
+
+                case IT_CHECK: {
+                    float pts[6] = {
+                        it->x + it->w * 0.2f,  it->y + it->h * 0.55f,
+                        it->x + it->w * 0.42f, it->y + it->h * 0.75f,
+                        it->x + it->w * 0.8f,  it->y + it->h * 0.28f
+                    };
+                    if (aa.graphics) {
+                        aa_draw_polyline(&aa, pts, 3, it->lw > 2.0f ? it->lw : 2.0f, it->color);
+                    } else {
+                        int lw = round_i(it->lw);
+                        HPEN pen = CreatePen(PS_SOLID, lw > 2 ? lw : 2, rgb_from_u32(it->color));
+                        HGDIOBJ oldP = SelectObject(hdc, pen);
+                        POINT gp[3] = {
+                            {round_i(pts[0]), round_i(pts[1])},
+                            {round_i(pts[2]), round_i(pts[3])},
+                            {round_i(pts[4]), round_i(pts[5])}
+                        };
+                        Polyline(hdc, gp, 3);
+                        SelectObject(hdc, oldP);
+                        DeleteObject(pen);
+                    }
+                    break;
                 }
-                SelectObject(hdc, oldB);
-                SelectObject(hdc, oldP);
-                DeleteObject(pen);
-                break;
-            }
-
-            case IT_LINE: {
-                int lw = round_i(it->lw);
-                HPEN pen = CreatePen(PS_SOLID, lw > 1 ? lw : 1, rgb_from_u32(it->color));
-                HGDIOBJ oldP = SelectObject(hdc, pen);
-                MoveToEx(hdc, round_i(it->x), round_i(it->y), NULL);
-                LineTo(hdc, round_i(it->x + it->w), round_i(it->y + it->h));
-                SelectObject(hdc, oldP);
-                DeleteObject(pen);
-                break;
-            }
-
-            case IT_DISC: {
-                HBRUSH br = CreateSolidBrush(rgb_from_u32(it->color));
-                HPEN nullPen = (HPEN)GetStockObject(NULL_PEN);
-                HGDIOBJ oldP = SelectObject(hdc, nullPen);
-                HGDIOBJ oldB = SelectObject(hdc, br);
-                int ix = round_i(it->x);
-                int iy = round_i(it->y);
-                int iw = round_i(it->w);
-                int ih = round_i(it->h);
-                if (iw < 2) iw = 2;
-                if (ih < 2) ih = 2;
-                Ellipse(hdc, ix, iy, ix + iw, iy + ih);
-                SelectObject(hdc, oldB);
-                SelectObject(hdc, oldP);
-                DeleteObject(br);
-                break;
-            }
-
-            case IT_CIRCLE: {
-                int lw = round_i(it->lw);
-                HPEN pen = CreatePen(PS_SOLID, lw > 1 ? lw : 1, rgb_from_u32(it->color));
-                HGDIOBJ oldP = SelectObject(hdc, pen);
-                HGDIOBJ oldB = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-                int ix = round_i(it->x);
-                int iy = round_i(it->y);
-                int iw = round_i(it->w);
-                int ih = round_i(it->h);
-                if (iw < 2) iw = 2;
-                if (ih < 2) ih = 2;
-                Ellipse(hdc, ix, iy, ix + iw, iy + ih);
-                SelectObject(hdc, oldB);
-                SelectObject(hdc, oldP);
-                DeleteObject(pen);
-                break;
-            }
-
-            case IT_CHECK: {
-                int lw = round_i(it->lw);
-                HPEN pen = CreatePen(PS_SOLID, lw > 2 ? lw : 2, rgb_from_u32(it->color));
-                HGDIOBJ oldP = SelectObject(hdc, pen);
-                POINT pts[3];
-                pts[0].x = round_i(it->x + it->w * 0.2f);
-                pts[0].y = round_i(it->y + it->h * 0.55f);
-                pts[1].x = round_i(it->x + it->w * 0.42f);
-                pts[1].y = round_i(it->y + it->h * 0.75f);
-                pts[2].x = round_i(it->x + it->w * 0.8f);
-                pts[2].y = round_i(it->y + it->h * 0.28f);
-                Polyline(hdc, pts, 3);
-                SelectObject(hdc, oldP);
-                DeleteObject(pen);
-                break;
-            }
 
             case IT_IMAGE: {
                 Image *img = it->img;
@@ -272,6 +299,8 @@ static int render_page_to_png_file(const Layout *L, int page, int w, int h,
             }
             }
         }
+        }
+        aa_end(&aa);
     }
 
     GdiFlush();
@@ -292,6 +321,20 @@ static int render_page_to_png_file(const Layout *L, int page, int w, int h,
     DeleteObject(hbm);
     DeleteDC(hdc);
 
+    if (outPng) *outPng = pngData;
+    else free(pngData);
+    if (outLen) *outLen = pngLen;
+    return 0;
+}
+
+static int render_page_to_png_file(const Layout *L, int page, int w, int h,
+                                   const char *outPath, char *err, int errcap)
+{
+    uint8_t *pngData = NULL;
+    size_t pngLen = 0;
+    if (render_page_to_png_buf(L, page, w, h, &pngData, &pngLen, err, errcap) != 0) {
+        return -1;
+    }
     if (file_write_all(outPath, pngData, pngLen) != 0) {
         free(pngData);
         set_err(err, errcap, "PNG 파일 쓰기에 실패했습니다.");
@@ -299,6 +342,52 @@ static int render_page_to_png_file(const Layout *L, int page, int w, int h,
     }
     free(pngData);
     return 0;
+}
+
+int export_mermaid_png_mem(const char *src, int len, int maxWidth,
+                           uint8_t **outPng, size_t *outLen, int *outW, int *outH)
+{
+    Layout L;
+    MermaidTheme mth;
+    MermaidDiagram *md;
+    int w, h, rc;
+
+    if (outPng) *outPng = NULL;
+    if (outLen) *outLen = 0;
+    if (outW) *outW = 0;
+    if (outH) *outH = 0;
+    if (!src || len <= 0) return -1;
+    if (maxWidth < 240) maxWidth = 680;
+    if (maxWidth > 2048) maxWidth = 2048;
+
+    memset(&L, 0, sizeof(L));
+    L.background = 0xFFFFFF;
+    L.npages = 1;
+
+    mermaid_theme_init(&mth, 0);
+    md = mermaid_layout(&L.arena, src, len, (float)maxWidth, 14.5f, &mth);
+    if (!md) {
+        arena_free(&L.arena);
+        return -1;
+    }
+
+    w = (int)ceilf(md->width);
+    h = (int)ceilf(md->height);
+    if (w < 1) w = 1;
+    if (h < 1) h = 1;
+    L.pageWidth = (float)w;
+    L.pageHeight = (float)h;
+
+    mermaid_emit(md, &L, 0, 0.0f, 0.0f);
+    rc = render_page_to_png_buf(&L, 0, w, h, outPng, outLen, NULL, 0);
+    free(L.text);
+    arena_free(&L.arena);
+
+    if (rc == 0) {
+        if (outW) *outW = w;
+        if (outH) *outH = h;
+    }
+    return rc;
 }
 
 static void build_png_layout_opts(const PngExportOptions *opt, LayoutOptions *out,

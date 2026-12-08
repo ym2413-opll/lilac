@@ -18,6 +18,7 @@
 #include "doc.h"
 #include "layout.h"
 #include "export.h"
+#include "aa_draw.h"
 #include "../res/resource.h"
 
 #pragma comment(lib, "user32.lib")
@@ -1755,102 +1756,151 @@ static void render_display_list(HDC hdc, const DocPane *pane, int viewW, int vie
     SetStretchBltMode(hdc, HALFTONE);
     SetBrushOrgEx(hdc, 0, 0, NULL);
 
-    for (layer = 0; layer < 2; layer++) {
-        for (i = 0; i < L->nitems; i++) {
-            const Item *it = &L->items[i];
-            float drawY = it->y - (float)scrollY;
-            float itemTop, itemBot;
+    {
+        AaCtx aa = {0};
+        for (layer = 0; layer < 2; layer++) {
+            for (i = 0; i < L->nitems; i++) {
+                const Item *it = &L->items[i];
+                float drawY = it->y - (float)scrollY;
+                float itemTop, itemBot;
 
-            if (it->layer != layer) continue;
-            if (it->type == IT_GLYPHS) {
-                itemTop = drawY - it->size * 1.25f;
-                itemBot = drawY + it->size * 0.65f;
-            } else {
-                itemTop = min(drawY, drawY + it->h) - it->lw;
-                itemBot = max(drawY, drawY + it->h) + it->lw;
-            }
-            if (itemBot < -50.0f || itemTop > (float)viewH + 100.0f) continue;
-
-            switch (it->type) {
-            case IT_FILL: {
-                COLORREF col = RGB((it->color >> 16) & 0xFF, (it->color >> 8) & 0xFF, it->color & 0xFF);
-                HBRUSH br = CreateSolidBrush(col);
-                RECT r = {(int)round(it->x), (int)round(drawY), (int)round(it->x + it->w), (int)round(drawY + it->h)};
-                if (it->radius > 0) {
-                    HPEN nullPen = (HPEN)GetStockObject(NULL_PEN);
-                    HGDIOBJ oldP = SelectObject(hdc, nullPen);
-                    HGDIOBJ oldB = SelectObject(hdc, br);
-                    RoundRect(hdc, r.left, r.top, r.right, r.bottom, (int)(it->radius * 2), (int)(it->radius * 2));
-                    SelectObject(hdc, oldB);
-                    SelectObject(hdc, oldP);
+                if (it->layer != layer) continue;
+                if (it->type == IT_GLYPHS) {
+                    itemTop = drawY - it->size * 1.25f;
+                    itemBot = drawY + it->size * 0.65f;
                 } else {
-                    FillRect(hdc, &r, br);
+                    itemTop = min(drawY, drawY + it->h) - it->lw;
+                    itemBot = max(drawY, drawY + it->h) + it->lw;
                 }
-                DeleteObject(br);
-                break;
-            }
+                if (itemBot < -50.0f || itemTop > (float)viewH + 100.0f) continue;
 
-            case IT_STROKE: {
-                COLORREF col = RGB((it->color >> 16) & 0xFF, (it->color >> 8) & 0xFF, it->color & 0xFF);
-                HPEN pen = CreatePen(PS_SOLID, max(1, (int)round(it->lw)), col);
-                HGDIOBJ oldP = SelectObject(hdc, pen);
-                HGDIOBJ oldB = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-                RECT r = {(int)round(it->x), (int)round(drawY), (int)round(it->x + it->w), (int)round(drawY + it->h)};
-                if (it->radius > 0) {
-                    RoundRect(hdc, r.left, r.top, r.right, r.bottom, (int)(it->radius * 2), (int)(it->radius * 2));
-                } else {
-                    Rectangle(hdc, r.left, r.top, r.right, r.bottom);
+                if (it->type == IT_IMAGE || it->type == IT_GLYPHS) {
+                    aa_end(&aa);
+                } else if (!aa.graphics) {
+                    aa_begin(&aa, hdc);
                 }
-                SelectObject(hdc, oldB);
-                SelectObject(hdc, oldP);
-                DeleteObject(pen);
-                break;
-            }
 
-            case IT_LINE: {
-                COLORREF col = RGB((it->color >> 16) & 0xFF, (it->color >> 8) & 0xFF, it->color & 0xFF);
-                HPEN pen = CreatePen(PS_SOLID, max(1, (int)round(it->lw)), col);
-                HGDIOBJ oldP = SelectObject(hdc, pen);
-                MoveToEx(hdc, (int)round(it->x), (int)round(drawY), NULL);
-                LineTo(hdc, (int)round(it->x + it->w), (int)round(drawY + it->h));
-                SelectObject(hdc, oldP);
-                DeleteObject(pen);
-                break;
-            }
+                switch (it->type) {
+                case IT_FILL:
+                    if (aa.graphics) {
+                        aa_fill_round_rect(&aa, it->x, drawY, it->w, it->h, it->radius, it->color);
+                    } else {
+                        COLORREF col = RGB((it->color >> 16) & 0xFF, (it->color >> 8) & 0xFF, it->color & 0xFF);
+                        HBRUSH br = CreateSolidBrush(col);
+                        RECT r = {(int)round(it->x), (int)round(drawY), (int)round(it->x + it->w), (int)round(drawY + it->h)};
+                        FillRect(hdc, &r, br);
+                        DeleteObject(br);
+                    }
+                    break;
 
-            case IT_DISC: {
-                COLORREF col = RGB((it->color >> 16) & 0xFF, (it->color >> 8) & 0xFF, it->color & 0xFF);
-                HBRUSH br = CreateSolidBrush(col);
-                HPEN nullPen = (HPEN)GetStockObject(NULL_PEN);
-                HGDIOBJ oldP = SelectObject(hdc, nullPen);
-                HGDIOBJ oldB = SelectObject(hdc, br);
-                int ix = (int)round(it->x);
-                int iy = (int)round(drawY);
-                int iw = max(2, (int)round(it->w));
-                int ih = max(2, (int)round(it->h));
-                Ellipse(hdc, ix, iy, ix + iw, iy + ih);
-                SelectObject(hdc, oldB);
-                SelectObject(hdc, oldP);
-                DeleteObject(br);
-                break;
-            }
+                case IT_STROKE:
+                    if (aa.graphics) {
+                        aa_stroke_round_rect(&aa, it->x, drawY, it->w, it->h, it->radius, it->lw, it->color);
+                    } else {
+                        COLORREF col = RGB((it->color >> 16) & 0xFF, (it->color >> 8) & 0xFF, it->color & 0xFF);
+                        HPEN pen = CreatePen(PS_SOLID, max(1, (int)round(it->lw)), col);
+                        HGDIOBJ oldP = SelectObject(hdc, pen);
+                        HGDIOBJ oldB = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+                        RECT r = {(int)round(it->x), (int)round(drawY), (int)round(it->x + it->w), (int)round(drawY + it->h)};
+                        Rectangle(hdc, r.left, r.top, r.right, r.bottom);
+                        SelectObject(hdc, oldB);
+                        SelectObject(hdc, oldP);
+                        DeleteObject(pen);
+                    }
+                    break;
 
-            case IT_CHECK: {
-                COLORREF col = RGB((it->color >> 16) & 0xFF, (it->color >> 8) & 0xFF, it->color & 0xFF);
-                HPEN pen = CreatePen(PS_SOLID, max(2, (int)round(it->lw)), col);
-                HGDIOBJ oldP = SelectObject(hdc, pen);
-                POINT pts[3];
-                pts[0].x = (int)round(it->x + it->w * 0.2f);
-                pts[0].y = (int)round(drawY + it->h * 0.55f);
-                pts[1].x = (int)round(it->x + it->w * 0.42f);
-                pts[1].y = (int)round(drawY + it->h * 0.75f);
-                pts[2].x = (int)round(it->x + it->w * 0.8f);
-                pts[2].y = (int)round(drawY + it->h * 0.28f);
-                Polyline(hdc, pts, 3);
-                SelectObject(hdc, oldP);
-                DeleteObject(pen);
-                break;
-            }
+                case IT_LINE:
+                    if (aa.graphics) {
+                        aa_draw_line(&aa, it->x, drawY, it->x + it->w, drawY + it->h, it->lw, it->color);
+                    } else {
+                        COLORREF col = RGB((it->color >> 16) & 0xFF, (it->color >> 8) & 0xFF, it->color & 0xFF);
+                        HPEN pen = CreatePen(PS_SOLID, max(1, (int)round(it->lw)), col);
+                        HGDIOBJ oldP = SelectObject(hdc, pen);
+                        MoveToEx(hdc, (int)round(it->x), (int)round(drawY), NULL);
+                        LineTo(hdc, (int)round(it->x + it->w), (int)round(drawY + it->h));
+                        SelectObject(hdc, oldP);
+                        DeleteObject(pen);
+                    }
+                    break;
+
+                case IT_DISC:
+                    if (aa.graphics) {
+                        aa_fill_ellipse(&aa, it->x, drawY, max(2.0f, it->w), max(2.0f, it->h), it->color);
+                    } else {
+                        COLORREF col = RGB((it->color >> 16) & 0xFF, (it->color >> 8) & 0xFF, it->color & 0xFF);
+                        HBRUSH br = CreateSolidBrush(col);
+                        HPEN nullPen = (HPEN)GetStockObject(NULL_PEN);
+                        HGDIOBJ oldP = SelectObject(hdc, nullPen);
+                        HGDIOBJ oldB = SelectObject(hdc, br);
+                        Ellipse(hdc, (int)round(it->x), (int)round(drawY),
+                                (int)round(it->x) + max(2, (int)round(it->w)),
+                                (int)round(drawY) + max(2, (int)round(it->h)));
+                        SelectObject(hdc, oldB);
+                        SelectObject(hdc, oldP);
+                        DeleteObject(br);
+                    }
+                    break;
+
+                case IT_CIRCLE:
+                    if (aa.graphics) {
+                        aa_stroke_ellipse(&aa, it->x, drawY, max(2.0f, it->w), max(2.0f, it->h), it->lw, it->color);
+                    } else {
+                        COLORREF col = RGB((it->color >> 16) & 0xFF, (it->color >> 8) & 0xFF, it->color & 0xFF);
+                        HPEN pen = CreatePen(PS_SOLID, max(1, (int)round(it->lw)), col);
+                        HGDIOBJ oldP = SelectObject(hdc, pen);
+                        HGDIOBJ oldB = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+                        Ellipse(hdc, (int)round(it->x), (int)round(drawY),
+                                (int)round(it->x) + max(2, (int)round(it->w)),
+                                (int)round(drawY) + max(2, (int)round(it->h)));
+                        SelectObject(hdc, oldB);
+                        SelectObject(hdc, oldP);
+                        DeleteObject(pen);
+                    }
+                    break;
+
+                case IT_POLY:
+                    if (aa.graphics && it->pts && it->npts >= 3) {
+                        float stackPts[32];
+                        float *shifted = (it->npts <= 16) ? stackPts : (float *)malloc((size_t)it->npts * 2u * sizeof(float));
+                        if (shifted) {
+                            int k;
+                            for (k = 0; k < it->npts; k++) {
+                                shifted[k * 2] = it->pts[k * 2];
+                                shifted[k * 2 + 1] = it->pts[k * 2 + 1] - (float)scrollY;
+                            }
+                            if (it->flags & IF_POLY_STROKE) {
+                                aa_stroke_poly(&aa, shifted, it->npts, it->lw, it->color);
+                            } else {
+                                aa_fill_poly(&aa, shifted, it->npts, it->color);
+                            }
+                            if (shifted != stackPts) free(shifted);
+                        }
+                    }
+                    break;
+
+                case IT_CHECK: {
+                    float pts[6] = {
+                        it->x + it->w * 0.2f,  drawY + it->h * 0.55f,
+                        it->x + it->w * 0.42f, drawY + it->h * 0.75f,
+                        it->x + it->w * 0.8f,  drawY + it->h * 0.28f
+                    };
+                    if (aa.graphics) {
+                        aa_draw_polyline(&aa, pts, 3, max(2.0f, it->lw), it->color);
+                    } else {
+                        COLORREF col = RGB((it->color >> 16) & 0xFF, (it->color >> 8) & 0xFF, it->color & 0xFF);
+                        HPEN pen = CreatePen(PS_SOLID, max(2, (int)round(it->lw)), col);
+                        HGDIOBJ oldP = SelectObject(hdc, pen);
+                        POINT gp[3] = {
+                            {(int)round(pts[0]), (int)round(pts[1])},
+                            {(int)round(pts[2]), (int)round(pts[3])},
+                            {(int)round(pts[4]), (int)round(pts[5])}
+                        };
+                        Polyline(hdc, gp, 3);
+                        SelectObject(hdc, oldP);
+                        DeleteObject(pen);
+                    }
+                    break;
+                }
 
             case IT_IMAGE: {
                 Image *img = it->img;
@@ -1993,6 +2043,8 @@ static void render_display_list(HDC hdc, const DocPane *pane, int viewW, int vie
             }
             }
         }
+        }
+        aa_end(&aa);
     }
 }
 
@@ -3432,7 +3484,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         case IDM_HELP_ABOUT:
             MessageBoxW(hWnd,
                         L"Lilac the Markdown Viewer\n\n"
-                        L"by ym2413-opll, Version 1.5.1.\n",
+                        L"by ym2413-opll, Version 1.6.0.\n",
                         L"정보", MB_OK | MB_ICONINFORMATION);
             return 0;
         }

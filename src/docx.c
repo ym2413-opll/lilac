@@ -13,6 +13,7 @@
 #include "font.h"
 #include "syntax.h"
 #include "math.h"
+#include "mermaid.h"
 
 /* Helper to sanitize a bookmark name for Word (UTF-8) */
 static void sanitize_bookmark(const char *slug, char *out, int maxlen)
@@ -394,6 +395,80 @@ static void emit_block(DocxCtx *ctx, Buf *b, Block *blk, int listNumId, int list
     }
 
     case BK_CODE: {
+        if (blk->lang && !ascii_icmp(blk->lang, "mermaid") && blk->text && blk->textlen > 0 && ctx->nimages + 1 < 128) {
+            Arena mmdArena = {0};
+            MermaidTheme mth;
+            MermaidDiagram *md;
+            mermaid_theme_init(&mth, 0);
+            md = mermaid_layout(&mmdArena, blk->text, blk->textlen, 720.0f, 14.5f, &mth);
+            if (md && md->width > 0.0f && md->height > 0.0f) {
+                Buf svgBuf = {0};
+                uint8_t *pngBytes = NULL;
+                size_t pngLen = 0;
+                int pw = 0, ph = 0;
+                int svgIdx, relIdSvg, relIdPng = 0;
+                char zipPath[128];
+                int64_t cx = (int64_t)(md->width * 9525.0f);
+                int64_t cy = (int64_t)(md->height * 9525.0f);
+                int64_t maxW = 5800000;
+                if (cx > maxW) {
+                    cy = (int64_t)((double)cy * (double)maxW / (double)cx);
+                    cx = maxW;
+                }
+
+                /* 1. Embed primary vector SVG */
+                mermaid_write_svg(md, &svgBuf);
+                svgIdx = ctx->nimages++;
+                ctx->images[svgIdx].img = NULL;
+                sprintf_s(ctx->images[svgIdx].filename, sizeof(ctx->images[svgIdx].filename), "media/image%d.svg", svgIdx + 1);
+                sprintf_s(zipPath, sizeof(zipPath), "word/%s", ctx->images[svgIdx].filename);
+                zip_add(ctx->z, zipPath, svgBuf.p, svgBuf.n, 1);
+                buf_free(&svgBuf);
+                relIdSvg = add_docx_rel(ctx, "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image",
+                                        ctx->images[svgIdx].filename, 0);
+                ctx->images[svgIdx].relId = relIdSvg;
+
+                /* 2. Embed PNG fallback for legacy Word viewers (OOXML svgBlip spec) */
+                if (export_mermaid_png_mem(blk->text, blk->textlen, 720, &pngBytes, &pngLen, &pw, &ph) == 0 &&
+                    pngBytes && pngLen > 0) {
+                    int pngIdx = ctx->nimages++;
+                    ctx->images[pngIdx].img = NULL;
+                    sprintf_s(ctx->images[pngIdx].filename, sizeof(ctx->images[pngIdx].filename), "media/image%d.png", pngIdx + 1);
+                    sprintf_s(zipPath, sizeof(zipPath), "word/%s", ctx->images[pngIdx].filename);
+                    zip_add(ctx->z, zipPath, pngBytes, pngLen, 1);
+                    free(pngBytes);
+                    relIdPng = add_docx_rel(ctx, "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image",
+                                            ctx->images[pngIdx].filename, 0);
+                    ctx->images[pngIdx].relId = relIdPng;
+                } else {
+                    free(pngBytes);
+                }
+
+                buf_printf(b, "<w:p><w:pPr><w:jc w:val=\"center\"/></w:pPr>"
+                              "<w:r><w:drawing><wp:inline distT=\"0\" distB=\"0\" distL=\"0\" distR=\"0\">"
+                              "<wp:extent cx=\"%lld\" cy=\"%lld\"/>"
+                              "<wp:docPr id=\"%d\" name=\"Mermaid %d\"/>"
+                              "<a:graphic xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\">"
+                              "<a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/picture\">"
+                              "<pic:pic xmlns:pic=\"http://schemas.openxmlformats.org/drawingml/2006/picture\">"
+                              "<pic:nvPicPr><pic:cNvPr id=\"%d\" name=\"Mermaid\"/><pic:cNvPicPr/></pic:nvPicPr>"
+                              "<pic:blipFill><a:blip r:embed=\"rId%d\">"
+                              "<a:extLst><a:ext uri=\"{96DAC541-7B7A-43D3-8B79-37D633B846F1}\">"
+                              "<asvg:svgBlip xmlns:asvg=\"http://schemas.microsoft.com/office/drawing/2016/SVG/main\" r:embed=\"rId%d\"/>"
+                              "</a:ext></a:extLst></a:blip>"
+                              "<a:stretch><a:fillRect/></a:stretch></pic:blipFill>"
+                              "<pic:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"%lld\" cy=\"%lld\"/></a:xfrm>"
+                              "<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></pic:spPr>"
+                              "</pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>",
+                           cx, cy, relIdSvg, relIdSvg, relIdSvg,
+                           relIdPng ? relIdPng : relIdSvg, relIdSvg,
+                           cx, cy);
+                arena_free(&mmdArena);
+                break;
+            }
+            arena_free(&mmdArena);
+        }
+        {
         int lineStart = 0;
         int tokCount = 0;
         SynToken *tokens = syntax_highlight(blk->lang, blk->text, blk->textlen, &tokCount);
@@ -446,6 +521,7 @@ static void emit_block(DocxCtx *ctx, Buf *b, Block *blk, int listNumId, int list
         }
         buf_puts(b, "</w:p>");
         if (tokens) free(tokens);
+        }
         break;
     }
 
@@ -602,6 +678,7 @@ int docx_write(Doc *doc, const char *path, char *err, int errcap)
                          "  <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\r\n"
                          "  <Default Extension=\"xml\" ContentType=\"application/xml\"/>\r\n"
                          "  <Default Extension=\"png\" ContentType=\"image/png\"/>\r\n"
+                         "  <Default Extension=\"svg\" ContentType=\"image/svg+xml\"/>\r\n"
                          "  <Default Extension=\"jpeg\" ContentType=\"image/jpeg\"/>\r\n"
                          "  <Default Extension=\"jpg\" ContentType=\"image/jpeg\"/>\r\n"
                          "  <Default Extension=\"gif\" ContentType=\"image/gif\"/>\r\n"
@@ -662,14 +739,23 @@ int docx_write(Doc *doc, const char *path, char *err, int errcap)
     {
         const char *bodyFace = font_get_family_face(FAM_BODY);
         const char *monoFace = font_get_family_face(FAM_MONO);
-        Buf bEsc = {0}, mEsc = {0};
-        const char *bf, *mf;
+        int tmpGid = 0;
+        Font *eaBodyFnt = font_resolve(FAM_BODY, 0, 0, 0xAC00, &tmpGid);
+        Font *eaMonoFnt = font_resolve(FAM_MONO, 0, 0, 0xAC00, &tmpGid);
+        const char *eaBodyFace = (eaBodyFnt && eaBodyFnt->face[0]) ? eaBodyFnt->face : (bodyFace && bodyFace[0] ? bodyFace : "Malgun Gothic");
+        const char *eaMonoFace = (eaMonoFnt && eaMonoFnt->face[0]) ? eaMonoFnt->face : (monoFace && monoFace[0] ? monoFace : "Malgun Gothic");
+        Buf bEsc = {0}, mEsc = {0}, bEaEsc = {0}, mEaEsc = {0};
+        const char *bf, *mf, *bef, *mef;
         Buf sbuf = {0};
 
         buf_put_xml(&bEsc, bodyFace ? bodyFace : "", -1);
         buf_put_xml(&mEsc, monoFace ? monoFace : "", -1);
+        buf_put_xml(&bEaEsc, eaBodyFace, -1);
+        buf_put_xml(&mEaEsc, eaMonoFace, -1);
         bf = bEsc.p ? bEsc.p : "";
         mf = mEsc.p ? mEsc.p : "";
+        bef = bEaEsc.p ? bEaEsc.p : "Malgun Gothic";
+        mef = mEaEsc.p ? mEaEsc.p : "Malgun Gothic";
 
         buf_printf(&sbuf,
             "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n"
@@ -677,7 +763,7 @@ int docx_write(Doc *doc, const char *path, char *err, int errcap)
             "  <w:docDefaults>\r\n"
             "    <w:rPrDefault>\r\n"
             "      <w:rPr>\r\n"
-            "        <w:rFonts w:ascii=\"%s\" w:hAnsi=\"%s\" w:cs=\"%s\" w:eastAsia=\"Malgun Gothic\"/>\r\n"
+            "        <w:rFonts w:ascii=\"%s\" w:hAnsi=\"%s\" w:cs=\"%s\" w:eastAsia=\"%s\"/>\r\n"
             "        <w:sz w:val=\"22\"/><w:szCs w:val=\"22\"/>\r\n"
             "        <w:color w:val=\"1F2328\"/>\r\n"
             "        <w:lang w:val=\"en-US\" w:eastAsia=\"ko-KR\"/>\r\n"
@@ -689,6 +775,7 @@ int docx_write(Doc *doc, const char *path, char *err, int errcap)
             "  </w:docDefaults>\r\n"
             "  <w:style w:type=\"paragraph\" w:default=\"1\" w:styleId=\"Normal\">\r\n"
             "    <w:name w:val=\"Normal\"/>\r\n"
+            "    <w:rPr><w:rFonts w:ascii=\"%s\" w:hAnsi=\"%s\" w:cs=\"%s\" w:eastAsia=\"%s\"/></w:rPr>\r\n"
             "  </w:style>\r\n"
             "  <w:style w:type=\"paragraph\" w:styleId=\"Heading1\">\r\n"
             "    <w:name w:val=\"heading 1\"/><w:basedOn w:val=\"Normal\"/><w:next w:val=\"Normal\"/>\r\n"
@@ -730,12 +817,12 @@ int docx_write(Doc *doc, const char *path, char *err, int errcap)
             "                   <w:left w:val=\"single\" w:sz=\"4\" w:space=\"6\" w:color=\"D0D7DE\"/>"
             "                   <w:bottom w:val=\"single\" w:sz=\"4\" w:space=\"6\" w:color=\"D0D7DE\"/>"
             "                   <w:right w:val=\"single\" w:sz=\"4\" w:space=\"6\" w:color=\"D0D7DE\"/></w:pBdr></w:pPr>\r\n"
-            "    <w:rPr><w:rFonts w:ascii=\"%s\" w:hAnsi=\"%s\" w:cs=\"%s\" w:eastAsia=\"Malgun Gothic\"/>"
+            "    <w:rPr><w:rFonts w:ascii=\"%s\" w:hAnsi=\"%s\" w:cs=\"%s\" w:eastAsia=\"%s\"/>"
             "           <w:sz w:val=\"19\"/><w:szCs w:val=\"19\"/><w:spacing w:val=\"10\"/></w:rPr>\r\n"
             "  </w:style>\r\n"
             "  <w:style w:type=\"character\" w:styleId=\"VerbatimChar\">\r\n"
             "    <w:name w:val=\"Verbatim Char\"/>\r\n"
-            "    <w:rPr><w:rFonts w:ascii=\"%s\" w:hAnsi=\"%s\" w:cs=\"%s\" w:eastAsia=\"Malgun Gothic\"/>"
+            "    <w:rPr><w:rFonts w:ascii=\"%s\" w:hAnsi=\"%s\" w:cs=\"%s\" w:eastAsia=\"%s\"/>"
             "           <w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"EFF1F3\"/><w:sz w:val=\"19\"/><w:spacing w:val=\"10\"/></w:rPr>\r\n"
             "  </w:style>\r\n"
             "  <w:style w:type=\"character\" w:styleId=\"Hyperlink\">\r\n"
@@ -761,13 +848,16 @@ int docx_write(Doc *doc, const char *path, char *err, int errcap)
             "                           <w:insideV w:val=\"single\" w:sz=\"4\" w:color=\"D0D7DE\"/></w:tblBorders></w:tblPr>\r\n"
             "  </w:style>\r\n"
             "</w:styles>",
-            bf, bf, bf,
-            mf, mf, mf,
-            mf, mf, mf);
+            bf, bf, bf, bef,
+            bf, bf, bf, bef,
+            mf, mf, mf, mef,
+            mf, mf, mf, mef);
         zip_add(z, "word/styles.xml", sbuf.p, sbuf.n, 1);
         buf_free(&sbuf);
         buf_free(&bEsc);
         buf_free(&mEsc);
+        buf_free(&bEaEsc);
+        buf_free(&mEaEsc);
     }
 
     /* word/numbering.xml */
